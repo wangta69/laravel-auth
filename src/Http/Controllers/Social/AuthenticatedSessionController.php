@@ -4,6 +4,7 @@ namespace Pondol\Auth\Http\Controllers\Social;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Schema;
 use JWTAuth;
 use Laravel\Socialite\Facades\Socialite;
 use Pondol\Auth\Events\Registered;
@@ -71,7 +72,7 @@ class AuthenticatedSessionController extends Controller
         $user = $result['user'];
         $type = $result['type'];
 
-        \Auth::login($user, true); // remember me
+        Auth::login($user, true); // remember me
 
         // $userToken = JWTAuth::fromUser($user); // 필요시 사용
 
@@ -119,7 +120,6 @@ class AuthenticatedSessionController extends Controller
      */
     private function findOrCreateUser($provider, $socialUser)
     {
-
         $auth_cfg = JsonKeyValue::getAsJson('auth');
 
         // 이메일 처리 (카카오 등 이메일 없을 경우 대비)
@@ -128,26 +128,29 @@ class AuthenticatedSessionController extends Controller
             $email = $socialUser->getId().'@'.$provider.'.social';
         }
 
-        // [변경] User::where -> $this->userModel->where
         $user = $this->userModel->withTrashed()->where('email', $email)->first();
 
-        // 삭제된 회원이라면 복구(Restore) 시킵니다.
+        // 삭제된 회원이라면 복구(Restore)
         if ($user && $user->trashed()) {
             $user->restore();
-            // 필요하다면 탈퇴 시 지워진 정보 재설정 로직 추가 가능
         }
 
         $type = 'login';
         if (! $user) {
             $type = 'register';
 
-            // [변경] new User -> new $this->userModel
             $class = get_class($this->userModel);
             $user = new $class;
 
             $user->name = $socialUser->getName() ?? $socialUser->getNickname() ?? 'Guest';
             $user->email = $email;
-            $user->password = null; //  소셜 로그인은 비밀번호 없음
+            $user->password = null; // 소셜 로그인은 비밀번호 없음
+
+            // [추가] 성별(gender) 컬럼이 있을 경우 M/F 표준화하여 저장
+            $rawGender = $this->extractGenderFromSocialUser($provider, $socialUser);
+            if ($rawGender && Schema::hasColumn($user->getTable(), 'gender')) {
+                $user->gender = $this->normalizeGender($rawGender);
+            }
 
             if ($auth_cfg->activate == 'auto' || $auth_cfg->activate == 'email') {
                 $user->active = 1;
@@ -159,11 +162,9 @@ class AuthenticatedSessionController extends Controller
             event(new Registered($user));
         }
 
-        // 로그인 시간 기록 (App\Models\User의 fillable에 logined_at이 있어야 함)
+        // 로그인 시간 기록
         $user->logined_at = now();
         $user->save();
-
-        // Trait에 있는 메서드라면 $this->storeToLog($user) 호출
 
         $this->findOrCreateSocialAccount($user, $provider, $socialUser);
 
@@ -197,5 +198,50 @@ class AuthenticatedSessionController extends Controller
                 'refresh_token' => $socialUser->refreshToken,
             ]);
         }
+    }
+
+    /**
+     * 공급자별 성별 원본 값 추출
+     */
+    private function extractGenderFromSocialUser(string $provider, $socialUser): ?string
+    {
+        $raw = method_exists($socialUser, 'getRaw')
+            ? $socialUser->getRaw()
+            : ($socialUser->user ?? []);
+
+        switch ($provider) {
+            case 'naver':
+                // 네이버는 'response' 안에 'gender' ('M', 'F', 'U')
+                return $raw['response']['gender'] ?? ($raw['gender'] ?? null);
+
+            case 'kakao':
+                // 카카오는 'kakao_account' 안에 'gender' ('male', 'female')
+                return $raw['kakao_account']['gender'] ?? ($raw['gender'] ?? null);
+
+            default:
+                return $raw['gender'] ?? null;
+        }
+    }
+
+    /**
+     * 성별 M / F 표준화 (W, FEMALE 등 -> F / M, MALE 등 -> M)
+     */
+    private function normalizeGender(?string $gender): ?string
+    {
+        if (! $gender) {
+            return null;
+        }
+
+        $g = strtoupper(trim($gender));
+
+        if (in_array($g, ['F', 'W', 'FEMALE', 'WOMAN'])) {
+            return 'F';
+        }
+
+        if (in_array($g, ['M', 'MALE', 'MAN'])) {
+            return 'M';
+        }
+
+        return null;
     }
 }
